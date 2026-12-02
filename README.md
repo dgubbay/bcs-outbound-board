@@ -16,7 +16,7 @@ Office-TV dashboard of this week's outbound activity per rep, pulled from HubSpo
 |---|---|
 | Dials per day | Calls owned by the rep with direction ≠ Inbound, bucketed Mon–Fri in Mountain time. Week resets Monday 12:00 AM MT. |
 | Pace target | 60 dials/day × business days elapsed (today prorated across 8am–5pm). Green ≥100%, amber ≥75%, red below. |
-| Talk time | Minutes on connected calls (outbound, over 5 min, contact not on an open deal). |
+| Talk time | Minutes on all outbound prospecting calls of 1+ minute, connect or not (contact/company not on an open deal or a client). |
 | Connect rate | Outbound calls longer than 5 minutes ÷ dials (no upper limit). HubSpot's call-outcome tag is ignored. Calls to contacts/companies with an open deal or that are existing clients (any closed-won deal) are excluded from both. |
 | Meetings booked | Meetings created this week by the rep, booked ahead of their start time, excluding titles containing interview / round / role discussion / training / test / hold: / internal / 1:1, and auto-logged Zoom/Teams records. |
 
@@ -41,7 +41,7 @@ Service key scopes needed: `crm.objects.contacts.read`, `crm.objects.owners.read
 Celebrates every **outbound** meeting booked this week (Mon–now, by booked date), newest first, using the same rule as the board's Outbound mtgs column. Each card shows the rep, the prospect (name, title, company), the meeting title, when it was booked and when it meets. A tally per rep vs weekly goal sits at the top (gold when the goal is hit). Up to 12 cards; extras show as "+N more".
 
 ## Outbound vs inbound meetings
-**Outbound mtgs** (colored vs target): none of the meeting's contacts or companies had a deal (any stage) when it was booked, AND no contact on it is, or has ever been, in the **SQL or Freemium** lifecycle stage. Weekly targets (`MEETING_TARGETS` in `scripts/build.py`): Rick and Thomas 2.5/wk; everyone else (SMB team) 5/wk; prorated by business days elapsed, ×30-day business days on the 30-day board. **Inbound mtgs** (own column, not color-coded): a contact on the meeting is/was SQL or Freemium. Meetings with an existing deal show as "+N on deals"; meetings with no linked contact/company fall back to the meeting type (Discovery Demo = new) and otherwise show as "unlinked". Without deals + companies read access, the board shows all meetings instead.
+**Outbound mtgs** (colored vs target): none of the meeting's contacts or companies had an **open** deal when it was booked or is a client (closed-won); old closed-lost deals don't count, AND no contact on it is, or has ever been, in the **SQL or Freemium** lifecycle stage. Weekly targets (`MEETING_TARGETS` in `scripts/build.py`): Rick and Thomas 2.5/wk; everyone else (SMB team) 5/wk; prorated by business days elapsed, ×30-day business days on the 30-day board. **Inbound mtgs** (own column, not color-coded): a contact on the meeting is/was SQL or Freemium. Meetings with an existing deal show as "+N on deals"; meetings with no linked contact/company fall back to the meeting type (Discovery Demo = new) and otherwise show as "unlinked". Without deals + companies read access, the board shows all meetings instead.
 
 
 ## New Deals page
