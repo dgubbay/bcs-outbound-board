@@ -34,6 +34,7 @@ REPS = {
 
 CONNECTED = "f240bbac-87c9-4f6e-bf70-924b57d47db7"
 REAL_CONNECT_MIN_MS = 300_000   # connect = outbound call LONGER than 5 min, no upper limit (per David, 2026-11-17)
+TALK_MIN_MS = 60_000            # talk time = all outbound prospecting calls of 1+ min, connect or not (2026-12-02)
 DIALS_PER_DAY = 60              # 300 / week
 MEETINGS_PER_WEEK = 5          # default outbound-meeting target per rep per week (SMB team)
 # Per-rep overrides (per David, 2026-10-27): Mid-Market/Enterprise reps carry a lower outbound target.
@@ -194,15 +195,19 @@ def assoc(token, frm, to, ids):
 
 
 def deal_createdates(token, ids):
+    """{deal_id: (createdate, closedate, is_closed, is_won)}"""
     out = {}
     ids = list(dict.fromkeys(ids))
     for i in range(0, len(ids), 100):
         r = requests.post(f"{API}/crm/v3/objects/deals/batch/read",
-                          json={"properties": ["createdate"], "inputs": [{"id": x} for x in ids[i:i + 100]]},
+                          json={"properties": ["createdate", "closedate", "hs_is_closed", "hs_is_closed_won"],
+                                "inputs": [{"id": x} for x in ids[i:i + 100]]},
                           headers={"Authorization": f"Bearer {token}"}, timeout=30)
         r.raise_for_status()
         for d in r.json().get("results", []):
-            out[str(d["id"])] = d["properties"].get("createdate")
+            p = d["properties"]
+            out[str(d["id"])] = (p.get("createdate"), p.get("closedate"),
+                                 (p.get("hs_is_closed") or "false") == "true", (p.get("hs_is_closed_won") or "false") == "true")
     return out
 
 
@@ -307,7 +312,17 @@ def classify_meetings(token, meetings):
             out[mid] = "new" if t in NEW_TYPES else "existing" if t in EXISTING_TYPES else "unlinked"
             continue
         deals = {d for c in cs for d in c2d.get(c, [])} | {d for c in cos for d in co2d.get(c, [])}
-        prior = [d for d in deals if created.get(d) and booked and ts(created[d]) < booked]
+        # "On deals" only if a deal was OPEN when the meeting was booked, or the account is a client (closed-won).
+        # An old closed-lost deal doesn't make a re-engagement meeting deal work (per David, 2026-12-02).
+        def live_at_booking(d):
+            info = created.get(d)
+            if not info or not info[0] or not booked or ts(info[0]) >= booked:
+                return False
+            cdate, closed, won = info[1], info[2], info[3]
+            if won:
+                return True
+            return not closed or bool(cdate and ts(cdate) > booked)
+        prior = [d for d in deals if live_at_booking(d)]
         ext = [c for c in cs if c not in internal]
         if cs and not ext:
             out[mid] = "internal"      # only BCS staff / test contacts on it: not a prospect meeting
@@ -441,6 +456,8 @@ def compute(data, start: date, buckets, bucket_of):
         # is ignored. Calls to contacts on open deals were already skipped above.
         if dur > REAL_CONNECT_MIN_MS:
             r["connects"] += 1
+        # Talk time is independent of the connect cutoff: every outbound prospecting call of 1+ min.
+        if dur >= TALK_MIN_MS:
             r["talk_ms"] += dur
     for m in data["meetings"]:
         r = rows.get(m.get("hubspot_owner_id"))
@@ -568,7 +585,7 @@ def render_board(rows, *, classified=True, filtered=True, key, label, dur, title
   </div>
 </div>
 <footer>
-  <div>Connect = outbound call over 5 min (outcome tag ignored) · Talk time = minutes on those calls · {'Outbound mtg = no contact is/was SQL or Freemium, no deal yet · Inbound mtg = an SQL/Freemium contact' if classified else 'Prospect-vs-deal meeting split needs deals + companies read access'} · Deals created · SQLs & freemiums by owner</div>
+  <div>Connect = outbound call over 5 min (outcome tag ignored) · Talk time = all outbound calls of 1+ min · {'Outbound mtg = no contact is/was SQL or Freemium, no open deal or client · Inbound mtg = an SQL/Freemium contact' if classified else 'Prospect-vs-deal meeting split needs deals + companies read access'} · Deals created · SQLs & freemiums by owner</div>
   <div>{f"Excludes {plural(sum(r['deal_calls'] for r in rows), 'call')} to open deals & existing clients" if filtered else "Target 60 dials/day"}</div>
 </footer>
 </section>"""
