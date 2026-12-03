@@ -248,11 +248,27 @@
   #snow i{position:absolute;top:-4vh;color:#eaf4ff;font-style:normal;line-height:1;will-change:transform;
     animation:snowfall linear infinite;text-shadow:0 0 .6vh rgba(200,225,255,.6)}
   @keyframes snowfall{0%{transform:translate3d(0,0,0)}100%{transform:translate3d(var(--dx),110vh,0)}}
+  /* ---- Winter extras: snowcaps, snowdrift, candy canes & snowmen ---- */
+  body.winter .row,body.winter .prow,body.winter .qrows .qrow,body.winter .lcard,body.winter .obcard,
+  body.winter .ndh,body.winter .obchip{position:relative}
+  body.winter .row::before,body.winter .prow::before,body.winter .qrows .qrow::before,body.winter .lcard::before,
+  body.winter .obcard::before,body.winter .ndh::before,body.winter .obchip::before{
+    content:"";position:absolute;left:.5vh;right:.5vh;top:-.75vh;height:1.5vh;pointer-events:none;z-index:1;
+    background:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 20' preserveAspectRatio='none'><path d='M0 20 V9 C8 3 16 4 22 8 C28 2 40 1 48 7 C56 3 64 5 70 9 C78 2 92 2 98 7 C106 3 114 5 120 9 V20 Z' fill='%23cfe1f7'/><path d='M0 16 V8 C8 2 16 3 22 7 C28 1 40 0 48 6 C56 2 64 4 70 8 C78 1 92 1 98 6 C106 2 114 4 120 8 V16 C100 18 20 18 0 16 Z' fill='%23ffffff'/></svg>") repeat-x;background-size:9vh 100%;filter:drop-shadow(0 .15vh .2vh rgba(0,10,40,.35))}
+  #drift,#wdeco{display:none}
+  body.winter #drift{display:block;position:fixed;left:0;right:0;bottom:0;height:2.4vh;z-index:3;pointer-events:none}
+  body.winter #drift svg{width:100%;height:100%;display:block}
+  body.winter #wdeco{display:block;position:fixed;inset:0;z-index:3;pointer-events:none}
+  #wdeco svg{position:absolute;filter:drop-shadow(0 .3vh .4vh rgba(0,0,0,.35))}
+  @media (prefers-reduced-motion:no-preference){#wdeco .bob{animation:bob 4s ease-in-out infinite}}
+  @keyframes bob{0%,100%{transform:translateY(0) rotate(var(--r,0deg))}50%{transform:translateY(-.5vh) rotate(var(--r,0deg))}}
   @media (prefers-reduced-motion:reduce){#snow{display:none!important}}
 </style>
 </head>
 <body class="{{SEASON}}">
 <div id="snow" aria-hidden="true"></div>
+<div id="drift" aria-hidden="true"><svg viewBox="0 0 1000 30" preserveAspectRatio="none"><path d="M0 30 V14 C40 4 80 6 120 12 C170 2 230 4 270 13 C320 5 370 3 420 11 C470 2 540 4 590 12 C640 5 700 2 750 10 C800 3 860 5 900 12 C940 6 975 7 1000 11 V30 Z" fill="#cfe1f7"/><path d="M0 30 V17 C40 7 80 9 120 15 C170 5 230 7 270 16 C320 8 370 6 420 14 C470 5 540 7 590 15 C640 8 700 5 750 13 C800 6 860 8 900 15 C940 9 975 10 1000 14 V30 Z" fill="#ffffff"/></svg></div>
+<div id="wdeco" aria-hidden="true"></div>
 <div id="prog"></div><div id="nav"></div>
 {{SLIDES}}
 <div id="stale">Board data is more than 45 minutes old — check the GitHub Action</div>
@@ -301,6 +317,21 @@
     del=(-Math.random()*20).toFixed(1),dx=((Math.random()-.5)*14).toFixed(1),op=(0.35+Math.random()*0.5).toFixed(2);
     h+='<i style="left:'+(Math.random()*100).toFixed(1)+'%;font-size:'+size+'vh;opacity:'+op+';animation-duration:'+dur+'s;animation-delay:'+del+'s;--dx:'+dx+'vw">'+flakes[i%flakes.length]+'</i>';}
   s.innerHTML=h;})();
+</script>
+<script>
+/* Winter decorations: candy canes + snowmen in the margins (never over data) */
+(function(){if(!document.body.classList.contains("winter"))return;
+  var cane='<svg viewBox="0 0 40 90"><path d="M12 86 V26 a12 12 0 0 1 24 0 v6" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round"/><path d="M12 86 V26 a12 12 0 0 1 24 0 v6" fill="none" stroke="#e3263b" stroke-width="9" stroke-linecap="butt" stroke-dasharray="7 7"/><path d="M12 86 V26 a12 12 0 0 1 24 0 v6" fill="none" stroke="#2f9e52" stroke-width="2" stroke-dasharray="7 7" stroke-dashoffset="7" opacity=".55"/></svg>';
+  var man='<svg viewBox="0 0 60 100"><ellipse cx="30" cy="96" rx="22" ry="3" fill="rgba(0,0,0,.25)"/><circle cx="30" cy="74" r="21" fill="#fff"/><circle cx="30" cy="43" r="15" fill="#fff"/><circle cx="30" cy="66" r="2.2" fill="#22263a"/><circle cx="30" cy="76" r="2.2" fill="#22263a"/><path d="M14 52 Q30 60 46 52 L46 57 Q30 64 14 57 Z" fill="#e3263b"/><rect x="38" y="54" width="6" height="14" rx="2" fill="#c41d30"/><circle cx="24.5" cy="39" r="2" fill="#22263a"/><circle cx="35.5" cy="39" r="2" fill="#22263a"/><path d="M30 43 L42 46 L30 47 Z" fill="#f28c28"/><rect x="18" y="24" width="24" height="4" rx="1.5" fill="#22263a"/><rect x="22" y="8" width="16" height="17" rx="1.5" fill="#22263a"/><rect x="22" y="19" width="16" height="3" fill="#e3263b"/><path d="M14 66 L2 58 M46 66 L57 56" stroke="#7a4b2a" stroke-width="2.5" stroke-linecap="round"/><circle cx="30" cy="74" r="21" fill="none" stroke="#cfe1f7" stroke-width="2"/></svg>';
+  /* [svg, left|right, x (vw from that edge), top (vh), height (vh), tilt] -- gutters are 2.4vw; top strip is clear of the nav at right */
+  var spots=[[man,"right",2.6,0.2,6.4,0],[cane,"right",7.4,0.4,5.8,12],[man,"right",11.6,0.3,6,0],[cane,"right",16.2,0.5,5.6,-14],
+             [man,"right",20.4,0.4,5.8,0],[cane,"right",24.8,0.6,5.2,10],
+             [cane,"left",0.3,30,5,-8],[man,"left",0.2,58,5,0],[cane,"left",0.3,82,4.4,10],
+             [man,"right",0.2,36,5,0],[cane,"right",0.4,66,4.6,-10],[man,"right",0.3,91,5.6,0],[man,"left",0.3,91,5.2,0]];
+  var h="";spots.forEach(function(s,i){var w=s[4]*(s[0]===man?0.6:0.45);
+    h+='<span class="bob" style="position:absolute;'+s[1]+':'+s[2]+'vw;top:'+s[3]+'vh;height:'+s[4]+'vh;width:'+w+'vh;--r:'+s[5]+'deg;animation-delay:-'+(i*0.7)+'s;display:block">'
+      +s[0].replace('<svg ','<svg style="width:100%;height:100%;position:static" ')+'</span>';});
+  document.getElementById("wdeco").innerHTML=h;})();
 </script>
 </body>
 </html>
