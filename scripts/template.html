@@ -236,9 +236,23 @@
   .obgrid.lg .obwho{font-size:4.2vh} .obgrid.lg .obsub{font-size:2.4vh} .obgrid.lg .obmt,.obgrid.lg .obwhen{font-size:1.9vh}
   .obgrid.sm .obwho{font-size:2.4vh} .obgrid.sm .obsub{font-size:1.6vh}
   .obmore{text-align:center;font-size:2vh;color:var(--teal);font-weight:700}
+  /* ---- Winter theme: build.py adds the "winter" class to body during December ---- */
+  body.winter{--bg:#0c1838;--panel:#16285a;--line:#27407c;--mute:#a8bde0;--purple:#5a7fc4;
+    background:radial-gradient(ellipse at 50% -10%,#1d3570 0%,#0c1838 60%) fixed,#0c1838}
+  body.winter .slide{z-index:2}
+  body.winter .row,body.winter .qrows .qrow,body.winter .ndcol,body.winter .lcard,body.winter .pc{
+    box-shadow:inset 0 .35vh 0 rgba(235,245,255,.28)}
+  body.winter h1 span::after{content:" \2744";color:#cfe6ff;font-weight:400;font-size:.8em;margin-left:.2em}
+  #snow{position:fixed;inset:0;pointer-events:none;z-index:1;overflow:hidden;display:none}
+  body.winter #snow{display:block}
+  #snow i{position:absolute;top:-4vh;color:#eaf4ff;font-style:normal;line-height:1;will-change:transform;
+    animation:snowfall linear infinite;text-shadow:0 0 .6vh rgba(200,225,255,.6)}
+  @keyframes snowfall{0%{transform:translate3d(0,0,0)}100%{transform:translate3d(var(--dx),110vh,0)}}
+  @media (prefers-reduced-motion:reduce){#snow{display:none!important}}
 </style>
 </head>
-<body>
+<body class="{{SEASON}}">
+<div id="snow" aria-hidden="true"></div>
 <div id="prog"></div><div id="nav"></div>
 {{SLIDES}}
 <div id="stale">Board data is more than 45 minutes old — check the GitHub Action</div>
@@ -278,6 +292,15 @@
   });
   show(start);
 })();
+</script>
+<script>
+/* Winter snowfall: only when the build marked this page as winter */
+(function(){if(!document.body.classList.contains("winter"))return;
+  var s=document.getElementById("snow"),flakes=["\u2744","\u2745","\u2746","\u2022","\u2022"],h="";
+  for(var i=0;i<70;i++){var size=(0.9+Math.random()*2.2).toFixed(2),dur=(9+Math.random()*14).toFixed(1),
+    del=(-Math.random()*20).toFixed(1),dx=((Math.random()-.5)*14).toFixed(1),op=(0.35+Math.random()*0.5).toFixed(2);
+    h+='<i style="left:'+(Math.random()*100).toFixed(1)+'%;font-size:'+size+'vh;opacity:'+op+';animation-duration:'+dur+'s;animation-delay:'+del+'s;--dx:'+dx+'vw">'+flakes[i%flakes.length]+'</i>';}
+  s.innerHTML=h;})();
 </script>
 </body>
 </html>

@@ -1125,7 +1125,8 @@ def build(data, now_local):
     obm = render_outbound_mtgs(week_outbound_meetings(data, monday), data.get("outbound_details"),
                                monday=monday, now_local=now_local, updated=updated)
     page = (tpl.replace("{{SLIDES}}", weekly + rolling + leads + obm + newdeals + wins + quota + reps)
-               .replace("{{GEN}}", str(int(now_local.timestamp()))))
+               .replace("{{GEN}}", str(int(now_local.timestamp())))
+               .replace("{{SEASON}}", "winter" if now_local.month == 12 else ""))   # December winter theme
     summary = {k: (None if v is None else len(v)) for k, v in data.items()}
     summary["week"] = [{k: r[k] for k in ("name", "dials", "deal_calls", "connects", "meetings", "mtg_existing", "mtg_inbound", "mtg_unlinked", "deals", "sqls", "freemiums")}
                        for r in week_rows]
