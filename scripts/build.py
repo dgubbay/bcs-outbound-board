@@ -287,6 +287,7 @@ def classify_meetings(token, meetings):
     2026-10-20 / 2026-10-27; how the contact was created doesn't matter), "new" (outbound prospect meeting) or
     "unlinked" (no contact/company to check).
     Returns None if the key lacks the deals/companies scopes."""
+    classify_meetings.contacts = {}
     ids = [m["hs_object_id"] for m in meetings if m.get("hs_object_id")]
     if not ids:
         return {}
@@ -324,6 +325,7 @@ def classify_meetings(token, meetings):
             return not closed or bool(cdate and ts(cdate) > booked)
         prior = [d for d in deals if live_at_booking(d)]
         ext = [c for c in cs if c not in internal]
+        classify_meetings.contacts[mid] = ext
         if cs and not ext:
             out[mid] = "internal"      # only BCS staff / test contacts on it: not a prospect meeting
             continue
@@ -459,11 +461,16 @@ def compute(data, start: date, buckets, bucket_of):
         # Talk time is independent of the connect cutoff: every outbound prospecting call of 1+ min.
         if dur >= TALK_MIN_MS:
             r["talk_ms"] += dur
-    for m in data["meetings"]:
+    seen_mtg = set()
+    for m in sorted(data["meetings"], key=lambda m: m.get("hs_createdate") or ""):
         r = rows.get(m.get("hubspot_owner_id"))
         if r and keep(local_day(m.get("hs_createdate"))) and is_prospect_meeting(m):
             kind = "new" if mclass is None else mclass.get(m.get("hs_object_id"), "unlinked")
             if kind == "new":
+                keys = mtg_keys(data, m)
+                if any(k in seen_mtg for k in keys):
+                    continue                # same contact already has an outbound meeting this week
+                seen_mtg.update(keys)
                 r["meetings"] += 1          # the headline number: brand-new prospect meetings only
             elif kind == "existing":
                 r["mtg_existing"] += 1
@@ -1007,6 +1014,15 @@ def meeting_people(token, mids):
 OBM_EXCLUDE_OWNERS = {"14324253"}   # David Gubbay: left off the Outbound Meetings page (per David, 2026-11-19)
 
 
+def mtg_keys(data, m):
+    """Dedupe keys for an outbound meeting: (contact, Monday of the booking week). At most ONE outbound
+    meeting per contact per week counts, e.g. a reschedule with the same person (per David, 2026-12-04)."""
+    d = local_day(m.get("hs_createdate"))
+    wk = d - timedelta(days=d.weekday()) if d else None
+    cs = (data.get("meeting_contacts") or {}).get(m.get("hs_object_id")) or []
+    return [(c, wk) for c in cs] or [("mtg:" + str(m.get("hs_object_id")), wk)]
+
+
 def week_outbound_meetings(data, monday):
     """This week's outbound prospect meetings (same rule as the board's Outbound mtgs column), newest booked first."""
     mclass = data.get("meeting_class")
@@ -1021,7 +1037,15 @@ def week_outbound_meetings(data, monday):
         kind = "new" if mclass is None else mclass.get(m.get("hs_object_id"), "unlinked")
         if kind == "new":
             out.append(m)
-    return sorted(out, key=lambda m: ts(m.get("hs_createdate")), reverse=True)
+    out.sort(key=lambda m: ts(m.get("hs_createdate")), reverse=True)
+    seen, uniq = set(), []
+    for m in out:                     # newest booking with a contact wins; earlier ones that week drop
+        keys = mtg_keys(data, m)
+        if any(k in seen for k in keys):
+            continue
+        seen.update(keys)
+        uniq.append(m)
+    return uniq
 
 
 def render_outbound_mtgs(mtgs, details, *, monday, now_local, updated):
@@ -1159,6 +1183,7 @@ def main():
         data["excluded_calls"] = calls_on_live_deals(token, [c for c in data["calls"]
                                                              if c.get("hs_call_direction") != "INBOUND"])
         data["meeting_class"] = classify_meetings(token, [m for m in data["meetings"] if is_prospect_meeting(m)])
+        data["meeting_contacts"] = getattr(classify_meetings, "contacts", {})
         try:
             monday = now_local.date() - timedelta(days=now_local.weekday())
             data["outbound_details"] = meeting_people(
