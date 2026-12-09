@@ -12,6 +12,7 @@ render from saved data instead of calling HubSpot.
 import html
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -871,105 +872,285 @@ def render_new_deals(deals, now_local, updated, latest=None):
             foot + "</section>")
 
 
-def render_leads(lead_rows, owners, *, start, first_mon, week_labels, now_local, updated):
-    """Leads page built on HubSpot Lead records (Leads object): owner, Lead Type, pipeline stage, created date."""
+LEAD_GRADE_DAYS = 14        # grade leads this old (so last week's cohort has final Rule-2 results)
+LEAD_LIST_DAYS = 7          # list leads created in the rolling last 7 days
+LEAD_ROWS_PER_REP = 7
+OUT_EMAIL_BAD_STATUS = {"BOUNCED", "FAILED", "SCHEDULED", "SENDING", "CANCELED", "CANCELLED"}
+
+
+def batch_read(token, obj, ids, props, history=None):
+    """{id: properties} via /crm/v3/objects/{obj}/batch/read (100 per call; 50 with history)."""
+    out, ids = {}, [str(x) for x in dict.fromkeys(ids)]
+    step = 50 if history else 100
+    for i in range(0, len(ids), step):
+        body = {"properties": props, "inputs": [{"id": x} for x in ids[i:i + step]]}
+        if history:
+            body["propertiesWithHistory"] = history
+        r = requests.post(f"{API}/crm/v3/objects/{obj}/batch/read", json=body,
+                          headers={"Authorization": f"Bearer {token}"}, timeout=30)
+        r.raise_for_status()
+        for o in r.json().get("results", []):
+            p = dict(o.get("properties") or {})
+            if history:
+                p["_history"] = o.get("propertiesWithHistory") or {}
+            out[str(o["id"])] = p
+        time.sleep(0.15)
+    return out
+
+
+def lead_touches(token, leads):
+    """Outreach logged against each recent lead, for the Inbound Outreach Standard.
+    Returns {"contacts": {lead: [contact props]}, "touches": {lead: [touch]}, "prev_owner": {lead: owner},
+             "emails_ok": bool}. touch = {"kind": "call"|"email", "id", "ts", "owner", "ok": counts-as-outreach}."""
+    ids = [str(l["hs_object_id"]) for l in leads if l.get("hs_object_id")]
+    if not ids:
+        return {"contacts": {}, "touches": {}, "prev_owner": {}, "emails_ok": True}
+
+    def soft_assoc(frm, to, src):
+        try:
+            return assoc(token, frm, to, src) if src else {}
+        except requests.HTTPError:
+            return {}
+    l2c = assoc(token, "leads", "contacts", ids)
+    cids = sorted({c for v in l2c.values() for c in v})
+    contacts = batch_read(token, "contacts", cids, ["firstname", "lastname", "email", "company", "hubspot_owner_id"]) if cids else {}
+    l2call, l2em = soft_assoc("leads", "calls", ids), soft_assoc("leads", "emails", ids)
+    c2call, c2em = soft_assoc("contacts", "calls", cids), soft_assoc("contacts", "emails", cids)
+
+    def union(lid, direct, via):
+        s = set(direct.get(lid, []))
+        for c in l2c.get(lid, []):
+            s.update(via.get(c, []))
+        return s
+    lead_calls = {lid: union(lid, l2call, c2call) for lid in ids}
+    lead_ems = {lid: union(lid, l2em, c2em) for lid in ids}
+    calls = batch_read(token, "calls", {x for v in lead_calls.values() for x in v},
+                       ["hs_timestamp", "hs_call_direction", "hubspot_owner_id"])
+    emails_ok, emails = True, {}
+    try:
+        emails = batch_read(token, "emails", {x for v in lead_ems.values() for x in v},
+                            ["hs_timestamp", "hs_email_direction", "hs_email_status", "hubspot_owner_id"])
+    except requests.HTTPError as e:
+        print(f"WARN: email engagements unavailable ({e.response.status_code})", file=sys.stderr)
+        emails_ok = False
+
+    touches = {}
+    for lid in ids:
+        t = []
+        for x in lead_calls[lid]:
+            p = calls.get(x)
+            if p and p.get("hs_timestamp"):
+                t.append({"kind": "call", "id": x, "ts": p["hs_timestamp"], "owner": p.get("hubspot_owner_id") or "",
+                          "ok": (p.get("hs_call_direction") or "OUTBOUND") != "INBOUND"})
+        for x in lead_ems[lid]:
+            p = emails.get(x)
+            if p and p.get("hs_timestamp"):
+                t.append({"kind": "email", "id": x, "ts": p["hs_timestamp"], "owner": p.get("hubspot_owner_id") or "",
+                          "ok": p.get("hs_email_direction") == "EMAIL"
+                                and (p.get("hs_email_status") or "SENT") not in OUT_EMAIL_BAD_STATUS})
+        touches[lid] = t
+
+    prev = {}
+    orphan = [str(l["hs_object_id"]) for l in leads if not l.get("hubspot_owner_id")]
+    if orphan:
+        try:
+            hist = batch_read(token, "leads", orphan, ["hubspot_owner_id"], history=["hubspot_owner_id"])
+            for lid, p in hist.items():
+                vals = [h.get("value") for h in sorted(p["_history"].get("hubspot_owner_id", []),
+                                                       key=lambda h: h.get("timestamp") or "", reverse=True)]
+                prev[lid] = next((v for v in vals if v), "")
+        except requests.HTTPError:
+            pass
+        for lid in orphan:          # fall back to the contact's owner
+            if not prev.get(lid):
+                prev[lid] = next((contacts.get(c, {}).get("hubspot_owner_id") for c in l2c.get(lid, [])
+                                  if contacts.get(c, {}).get("hubspot_owner_id")), "")
+    return {"contacts": {lid: [dict(contacts[c], id=c) for c in l2c.get(lid, []) if c in contacts] for lid in ids},
+            "touches": touches, "prev_owner": prev, "emails_ok": emails_ok}
+
+
+def grade_lead(created, touches, owner, now, emails_ok=True):
+    """Inbound Outreach Standard (per David, 2026-12-08). Clock starts at lead creation; exact hours.
+    Rule 1: first outreach within 24 h. Rule 2: 4+ outreaches within 7 days, at least 1 a call.
+    Counts: outbound calls (incl. voicemails), sent emails; only the lead owner's. Returns a dict."""
+    d1, d7 = created + timedelta(hours=24), created + timedelta(days=7)
+    seen, T = set(), []
+    for t in touches or []:
+        key = (t["kind"], t["id"])
+        if key in seen or not t["ok"] or (owner and t["owner"] != owner):
+            continue
+        tt = ts(t["ts"])
+        if tt is None or tt < created - timedelta(minutes=5) or tt > min(now, d7):
+            continue
+        seen.add(key)
+        T.append((tt, t["kind"]))
+    T.sort()
+    first = T[0][0] if T else None
+    n, call = len(T), any(k == "call" for _, k in T)
+    r1 = "met" if first and first <= d1 else ("pending" if now < d1 else "missed")
+    r2 = "met" if n >= 4 and call else ("running" if now < d7 else "missed")
+    if r1 == "pending":
+        flag = "new"
+    elif r1 == "met" and r2 == "met":
+        flag = "green"
+    elif r1 == "met" and r2 == "running":
+        flag = "yellow"
+    elif n == 0 or (r1 == "missed" and r2 == "missed"):
+        flag = "red"
+    else:
+        flag = "orange"            # one rule missed (incl. Rule 1 missed while Rule 2 still running)
+    need = max(4 - n, 0 if call else 1)
+    return {"flag": flag, "r1": r1, "r2": r2, "n": n, "call": call, "first": first, "d1": d1, "d7": d7,
+            "need": need, "last": T[-1][0] if T else None, "partial": not emails_ok}
+
+
+LG_FLAG_ORDER = {"red": 0, "orange": 1, "new": 2, "yellow": 3, "green": 4}
+LG_FLAG_LABEL = {"green": "Both rules met", "yellow": "On track", "orange": "One rule missed",
+                 "red": "Both missed / no outreach", "new": "New · first touch due"}
+
+
+def lead_display_name(lead, contacts):
+    raw = " ".join((lead.get("hs_lead_name") or "").split())
+    parts = re.split(r"(?:^|\s)-(?:\s|$)", raw, maxsplit=1)      # "First Last - Company", "- Company", "Name -"
+    name, co = (parts[0].strip(" -"), parts[1].strip(" -")) if len(parts) == 2 else (raw.strip(" -"), "")
+    c = (contacts or [{}])[0] if contacts else {}
+    if not name:
+        name = f'{c.get("firstname") or ""} {c.get("lastname") or ""}'.strip() or (c.get("email") or "")
+    if not co:
+        co = (c.get("company") or "").strip()
+    return name or co or "Unnamed lead", co if name else ""
+
+
+def short_dur(delta):
+    m = int(delta.total_seconds() // 60)
+    return f"{m}m" if m < 60 else (f"{m // 60}h" if m < 48 * 60 else f"{m // 1440}d")
+
+
+def render_leads(lead_rows, owners, touch=None, *, start, first_mon, week_labels, now_local, updated):
+    """Inbound Leads page: 30-day weekly volume chart + last-7-day leads graded per the Inbound Outreach Standard."""
     tag = f'<section class="slide" data-dur="{SLIDE_SECONDS_LEADS}" data-key="leads" data-label="Leads">'
-    head = (f'<header><h1><span>BCS</span> Leads · last {ROLLING_DAYS} days</h1>'
-            f'<div class="meta">{start.strftime("%b %-d")} – {now_local.strftime("%b %-d")} · HubSpot Lead records'
+    head = (f'<header><h1><span>BCS</span> Inbound Leads</h1>'
+            f'<div class="meta">HubSpot Lead records · graded on the Inbound Outreach Standard'
             f' · updated <b>{updated}</b> MT</div></header>')
     if lead_rows is None:
         return (tag + head + '<div class="empty"><b>Leads unavailable</b>'
                 '<small>The HubSpot key needs Leads read access (crm.objects.leads.read).</small></div></section>')
-    leads = []
-    for p in lead_rows:
-        d = local_day(p.get("hs_createdate"))
-        if not d or d < start:
-            continue
-        leads.append({"owner": p.get("hubspot_owner_id") or "", "day": d,
-                      "type": LEAD_TYPES.get(p.get("hs_lead_type"), "Other"),
-                      "stage": LEAD_STAGES.get(p.get("hs_pipeline_stage"), "New")})
-    n_weeks = len(week_labels)
+    esc = html.escape
+    now = now_local.astimezone(timezone.utc)
     names = dict(REPS)
     names.update(owners or {})
-    others = {L["owner"] for L in leads} - set(REPS) - {""}
-    order = list(REPS) + sorted(others, key=lambda o: names.get(o, o)) + [""]
-    esc = html.escape
-    types = [t for t in LEAD_TYPE_ORDER if any(L["type"] == t for L in leads)] or ["SQL"]
 
-    def legend(items):
-        return '<div class="lleg">' + "".join(f'<span><i class="{c}"></i>{t}</span>' for c, t in items) + "</div>"
-
-    type_leg = legend([(LEAD_TYPE_CLS[t], t) for t in types])
-    tally = lambda ls: {t: sum(1 for L in ls if L["type"] == t) for t in types}
-
-    # ---- 1. Leads by type, per week (stacked columns, first type at the base)
+    # ---- left: leads per week, last 30 days
     def rng(i):
         a = max(start, first_mon + timedelta(weeks=i))
         b = min(now_local.date(), first_mon + timedelta(weeks=i, days=6))
         if a == b:
             return a.strftime("%b %-d")
         return f'{a.strftime("%b %-d")}–{b.strftime("%-d" if a.month == b.month else "%b %-d")}'
-    wk = lambda L: (L["day"] - first_mon).days // 7
-    weeks = [(rng(i), [L for L in leads if wk(L) == i]) for i in range(n_weeks)]
-    wmax = max([len(ls) for _, ls in weeks] + [1])
-    cols = []
-    for i, (lbl, ls) in enumerate(weeks):
-        cur = " cur" if i == n_weeks - 1 else ""
-        t = tally(ls)
-        segs = "".join(f'<i class="{LEAD_TYPE_CLS[k]}" style="flex:{v} 0 0">{v if v / wmax >= .12 else ""}</i>'
-                       for k, v in reversed(list(t.items())) if v)
-        tip = ", ".join(f"{v} {k}" for k, v in t.items() if v) or "none"
-        cols.append(f'<div class="wcol{cur}" title="{lbl}: {tip}"><div class="wplot"><b>{len(ls)}</b>'
-                    f'<div class="wstack" style="height:{len(ls) / wmax * 88:.2f}%">{segs}</div></div>'
-                    f'<span>{"This week" if cur else lbl}</span></div>')
-    c1 = (f'<div class="lcard"><div class="lct"><h2>Leads by type · per week</h2>{type_leg}</div>'
-          f'<div class="wchart">{"".join(cols)}</div></div>')
+    n_weeks = len(week_labels)
+    days = [local_day(p.get("hs_createdate")) for p in lead_rows]
+    wk_counts = [sum(1 for d in days if d and d >= start and (d - first_mon).days // 7 == i) for i in range(n_weeks)]
+    wmax = max(wk_counts + [1])
+    cols = "".join(
+        f'<div class="wcol{" cur" if i == n_weeks - 1 else ""}"><div class="wplot"><b>{c}</b>'
+        f'<div class="wstack lgbar" style="height:{c / wmax * 86:.1f}%"></div></div>'
+        f'<span>{"This wk" if i == n_weeks - 1 else max(start, first_mon + timedelta(weeks=i)).strftime("%b %-d")}</span></div>'
+        for i, c in enumerate(wk_counts))
+    total30 = sum(wk_counts)
 
-    # ---- 2. Leads by rep (stacked by type, shared scale)
-    rows = []
-    for oid in order:
-        mine = [L for L in leads if L["owner"] == oid]
-        if oid not in REPS and not mine:
+    # ---- grade every lead from the last 14 days
+    graded = []
+    tdata = touch or {}
+    for p in lead_rows:
+        c = ts(p.get("hs_createdate"))
+        if not c or c < now - timedelta(days=LEAD_GRADE_DAYS):
             continue
-        rows.append((oid, names.get(oid, f"Owner {oid}") if oid else "Unassigned", mine))
-    rmax = max([len(m) for *_, m in rows] + [1])
-    bars = []
-    for oid, nm, mine in rows:
-        t = tally(mine)
-        segs = "".join(f'<i class="{LEAD_TYPE_CLS[k]}" style="width:{v / rmax * 100:.2f}%">{v if v / rmax >= .08 else ""}</i>'
-                       for k, v in t.items() if v)
-        tip = ", ".join(f"{v} {k}" for k, v in t.items() if v) or "no leads"
-        bars.append(f'<div class="hrow{" un" if not oid else ""}" title="{esc(nm)}: {tip}"><span class="hn">{esc(nm)}</span>'
-                    f'<div class="hbar">{segs}</div><b>{len(mine)}</b></div>')
-    c2 = (f'<div class="lcard"><div class="lct"><h2>Leads by rep</h2>{type_leg}</div>'
-          f'<div class="hchart">{"".join(bars)}</div></div>')
+        lid = str(p.get("hs_object_id"))
+        owner = p.get("hubspot_owner_id") or ""
+        credited = owner or (tdata.get("prev_owner") or {}).get(lid, "")
+        g = grade_lead(c, (tdata.get("touches") or {}).get(lid), credited, now, tdata.get("emails_ok", True)) if touch else None
+        nm, co = lead_display_name(p, (tdata.get("contacts") or {}).get(lid))
+        graded.append({"lead": p, "id": lid, "created": c, "owner": owner, "credited": credited, "g": g,
+                       "name": nm, "co": co, "recent": c >= now - timedelta(days=LEAD_LIST_DAYS)})
+    recent = [x for x in graded if x["recent"]]
 
-    # ---- 3. Lead status by rep (bar length = lead count, split by pipeline stage)
-    stage_leg = legend([(LEAD_STAGE_CLS[k], k) for k in LEAD_STAGE_ORDER])
-    srows = []
-    for oid, nm, mine in rows:
-        n = len(mine)
-        cnt = {k: sum(1 for L in mine if L["stage"] == k) for k in LEAD_STAGE_ORDER}
-        if not n:
-            bar = '<div class="sbar empty">no leads</div>'
+    def row(x):
+        g, c = x["g"], x["created"]
+        lc = c.astimezone(TZ)
+        age = (lc.strftime("%a %-I") + lc.strftime("%p").lower()[0]) if now - c < timedelta(days=6) else lc.strftime("%b %-d")
+        if not g:
+            return (f'<div class="lg"><i class="dot new"></i><div class="lgt"><b>{esc(x["name"])}</b>'
+                    f'<small>{esc(age)}</small></div></div>')
+        bits = [f'{g["n"]}/4', "call ✓" if g["call"] else "no call"]
+        if g["first"]:
+            bits.append(f'1st {short_dur(g["first"] - c)}')
+        if g["r1"] == "pending":
+            status = f'first touch due {g["d1"].astimezone(TZ).strftime("%a %-I:%M %p")}'
+        elif g["r2"] == "running" and g["flag"] in ("yellow", "orange"):
+            need = f'needs {g["need"]} more{" incl. a call" if not g["call"] else ""}'
+            status = (("speed missed · " if g["r1"] == "missed" else "")
+                      + f'{need} by {g["d7"].astimezone(TZ).strftime("%a %b %-d")}')
+        elif g["flag"] == "green":
+            status = "both rules met"
         else:
-            segs = "".join(f'<i class="{LEAD_STAGE_CLS[k]}" style="flex:{v} 0 0">{v if v / rmax >= .05 else ""}</i>'
-                           for k, v in cnt.items() if v)
-            bar = f'<div class="strack"><div class="sbar" style="width:{n / rmax * 100:.2f}%">{segs}</div></div>'
-        worked = cnt["Connected"] + cnt["Qualified"]
-        tip = ", ".join(f"{v} {k}" for k, v in cnt.items() if v) or "no leads"
-        srows.append(f'<div class="srow{" un" if not oid else ""}" title="{esc(nm)}: {tip}"><span class="hn">{esc(nm)}</span>{bar}'
-                     f'<span class="sn"><b>{n}</b>{f" · {round(worked / n * 100)}% connected+" if n else ""}</span></div>')
-    c3 = (f'<div class="lcard wide"><div class="lct"><h2>Lead status by rep</h2>{stage_leg}</div>'
-          f'<div class="schart">{"".join(srows)}</div></div>')
+            miss = [r for r, k in (("speed", "r1"), ("cadence", "r2")) if g[k] == "missed"]
+            status = "no outreach" if g["n"] == 0 else " & ".join(miss) + " missed"
+        co = f' <em>{esc(x["co"])}</em>' if x["co"] else ""
+        un = ' <span class="lgun">unassigned</span>' if not x["owner"] else ""
+        return (f'<div class="lg f-{g["flag"]}"><i class="dot {g["flag"]}"></i><div class="lgt">'
+                f'<b>{esc(x["name"])}{co}{un}</b><small>{esc(age)} · {" · ".join(bits)}</small><span class="lgs">{esc(status)}</span>'
+                f'</div></div>')
 
-    un = sum(1 for L in leads if not L["owner"])
-    unb = f' · <b class="bad">{un} unassigned</b>' if un else ""
-    mix = " · ".join(f"{v} {k}" for k, v in tally(leads).items() if v)
-    foot = (f'<footer><div>{plural(len(leads), "lead")}{" · " + mix if mix else ""}{unb}'
-            f' · lead records created in the window, by lead owner · connected+ = connected or qualified</div>'
-            f'<div>Weeks start Monday</div></footer>')
-    return tag + head + f'<div class="lcharts">{c1}{c2}</div>{c3}' + foot + "</section>"
+    # ---- right: one column per credited owner with leads in the last 7 days
+    owners_in = {x["credited"] for x in recent}
+    order = [o for o in REPS if o in owners_in] + sorted(o for o in owners_in - set(REPS) if o) + ([""] if "" in owners_in else [])
+    colhtml = []
+    for o in order:
+        mine = [x for x in recent if x["credited"] == o]
+        mine.sort(key=lambda x: (LG_FLAG_ORDER.get(x["g"]["flag"], 2) if x["g"] else 2, -x["created"].timestamp()))
+        shown, rest = mine[:LEAD_ROWS_PER_REP], mine[LEAD_ROWS_PER_REP:]
+        allg = [x["g"] for x in graded if x["credited"] == o and x["g"]]
+        r1d = [g for g in allg if g["r1"] != "pending"]
+        r2d = [g for g in allg if g["r2"] != "running"]
+        summ = ""
+        if touch:
+            s1 = f'Speed {sum(g["r1"] == "met" for g in r1d)}/{len(r1d)}' if r1d else "Speed –"
+            s2 = f'Cadence {sum(g["r2"] == "met" for g in r2d)}/{len(r2d)}' if r2d else "Cadence –"
+            summ = f'<small>{s1} · {s2} <span class="lgnote">(14 d)</span></small>'
+        more = ""
+        if rest:
+            greens = sum(1 for x in rest if x["g"] and x["g"]["flag"] == "green")
+            more = f'<div class="lgmore">+{len(rest)} more{f" ({greens} green)" if greens else ""}</div>'
+        nm = names.get(o, f"Owner {o}") if o else "Unassigned"
+        colhtml.append(f'<div class="lgcol{" un" if not o else ""}"><div class="lgh"><span>{esc(nm)}</span><b>{len(mine)}</b>{summ}</div>'
+                       f'<div class="lglist">{"".join(row(x) for x in shown)}{more}</div></div>')
+
+    if touch and recent:
+        gs = [x["g"] for x in recent]
+        cnt = {f: sum(1 for g in gs if g["flag"] == f) for f in LG_FLAG_ORDER}
+        tally = " ".join(f'<span><i class="dot {f}"></i>{cnt[f]}</span>' for f in ("green", "yellow", "orange", "red", "new") if cnt[f])
+    else:
+        tally = ""
+    legend = "".join(f'<div><i class="dot {f}"></i>{LG_FLAG_LABEL[f]}</div>' for f in ("green", "yellow", "orange", "red", "new"))
+    note = ""
+    if touch and not touch.get("emails_ok", True):
+        note = '<div class="lgwarn">Emails unavailable — grades count calls only</div>'
+    elif touch is None:
+        note = '<div class="lgwarn">Outreach data unavailable — grades hidden</div>'
+    left = (f'<div class="lgleft"><div class="lcard"><div class="lct"><h2>Inbound leads per week</h2>'
+            f'<small class="lgsub">{total30} in 30 days</small></div><div class="wchart">{cols}</div></div>'
+            f'<div class="lcard lglegend"><div class="lct"><h2>Last 7 days · {len(recent)} leads</h2></div>'
+            f'<div class="lgtally">{tally}</div>{legend}'
+            f'<div class="lgrules">Rule 1: first touch ≤ 24 h · Rule 2: 4+ touches in 7 days incl. a call · '
+            f'calls & sent emails by the lead owner</div>{note}</div></div>')
+    if recent:
+        right = f'<div class="lggrid" style="grid-template-columns:repeat({len(colhtml)},minmax(0,1fr))">{"".join(colhtml)}</div>'
+    else:
+        right = '<div class="lggrid empty1"><div class="empty"><b>No inbound leads in the last 7 days</b></div></div>'
+    foot = (f'<footer><div>Clock starts when the lead is created (MT) · only outreach logged by the lead owner counts · '
+            f'unassigned leads credited to their last owner · Speed/Cadence = rule met / decided, last 14 days</div>'
+            f'<div>Listing: rolling {LEAD_LIST_DAYS} days</div></footer>')
+    return tag + head + f'<div class="lgbody">{left}{right}</div>' + foot + "</section>"
 
 
 def meeting_people(token, mids):
@@ -1144,7 +1325,7 @@ def build(data, now_local):
     newdeals = render_new_deals(data.get("deals"), now_local, updated, data.get("latest_deal"))
     quota = render_quota(data.get("won"), data.get("open_deals"), now_local, updated)
     wins = render_wins(data.get("won"), now_local, updated)
-    leads = render_leads(data.get("lead_objs"), data.get("lead_owners"),
+    leads = render_leads(data.get("lead_objs"), data.get("lead_owners"), data.get("lead_touch"),
                          start=start, first_mon=first_mon, week_labels=week_labels, now_local=now_local, updated=updated)
     obm = render_outbound_mtgs(week_outbound_meetings(data, monday), data.get("outbound_details"),
                                monday=monday, now_local=now_local, updated=updated)
@@ -1170,7 +1351,7 @@ def main():
         data.setdefault("freemiums", None); data.setdefault("open_deals", None)
         data.setdefault("meeting_class", None); data.setdefault("excluded_calls", [])
         data.setdefault("won", None); data.setdefault("latest_deal", None)
-        data.setdefault("lead_objs", None); data.setdefault("lead_owners", {})
+        data.setdefault("lead_objs", None); data.setdefault("lead_owners", {}); data.setdefault("lead_touch", None)
         data.setdefault("outbound_details", {})
     else:
         token = os.environ.get("HUBSPOT_TOKEN")
@@ -1178,7 +1359,15 @@ def main():
             sys.exit("HUBSPOT_TOKEN not set")
         data = fetch(token, since)
         data["latest_deal"] = latest_deal(token)
+        cutoff = now_local.astimezone(timezone.utc) - timedelta(days=LEAD_GRADE_DAYS)
+        recent_leads = [l for l in data["lead_objs"] or [] if ts(l.get("hs_createdate")) and ts(l["hs_createdate"]) >= cutoff]
+        try:
+            data["lead_touch"] = lead_touches(token, recent_leads)
+        except requests.HTTPError as e:
+            print(f"WARN: lead outreach unavailable ({e.response.status_code})", file=sys.stderr)
+            data["lead_touch"] = None
         others = {c.get("hubspot_owner_id") for c in data["lead_objs"] or []}
+        others |= set(((data.get("lead_touch") or {}).get("prev_owner") or {}).values())
         data["lead_owners"] = owner_names(token, sorted(o for o in others if o and o not in REPS))
         data["excluded_calls"] = calls_on_live_deals(token, [c for c in data["calls"]
                                                              if c.get("hs_call_direction") != "INBOUND"])
