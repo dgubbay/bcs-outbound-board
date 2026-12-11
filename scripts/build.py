@@ -875,6 +875,7 @@ def render_new_deals(deals, now_local, updated, latest=None):
 LEAD_GRADE_DAYS = 14        # grade leads this old (so last week's cohort has final Rule-2 results)
 LEAD_LIST_DAYS = 7          # list leads created in the rolling last 7 days
 LEAD_ROWS_PER_REP = 7
+CONNECTED_STAGES = {"connected-stage-id", "qualified-stage-id"}   # Lead pipeline stages that mean "we connected"
 OUT_EMAIL_BAD_STATUS = {"BOUNCED", "FAILED", "SCHEDULED", "SENDING", "CANCELED", "CANCELLED"}
 
 
@@ -950,26 +951,33 @@ def lead_touches(token, leads):
                                 and (p.get("hs_email_status") or "SENT") not in OUT_EMAIL_BAD_STATUS})
         touches[lid] = t
 
-    prev = {}
+    prev, connected = {}, {}
     orphan = [str(l["hs_object_id"]) for l in leads if not l.get("hubspot_owner_id")]
-    if orphan:
-        try:
-            hist = batch_read(token, "leads", orphan, ["hubspot_owner_id"], history=["hubspot_owner_id"])
-            for lid, p in hist.items():
+    try:
+        hist = batch_read(token, "leads", ids, ["hubspot_owner_id", "hs_pipeline_stage"],
+                          history=["hubspot_owner_id", "hs_pipeline_stage"])
+        for lid, p in hist.items():
+            # first time the Lead entered Connected (or straight to Qualified) — per David, 2026-12-11
+            hits = [h.get("timestamp") for h in p["_history"].get("hs_pipeline_stage", [])
+                    if h.get("value") in CONNECTED_STAGES and h.get("timestamp")]
+            if hits:
+                connected[lid] = min(hits)
+            if lid in orphan:
                 vals = [h.get("value") for h in sorted(p["_history"].get("hubspot_owner_id", []),
                                                        key=lambda h: h.get("timestamp") or "", reverse=True)]
                 prev[lid] = next((v for v in vals if v), "")
-        except requests.HTTPError:
-            pass
+    except requests.HTTPError:
+        pass
+    if orphan:
         for lid in orphan:          # fall back to the contact's owner
             if not prev.get(lid):
                 prev[lid] = next((contacts.get(c, {}).get("hubspot_owner_id") for c in l2c.get(lid, [])
                                   if contacts.get(c, {}).get("hubspot_owner_id")), "")
     return {"contacts": {lid: [dict(contacts[c], id=c) for c in l2c.get(lid, []) if c in contacts] for lid in ids},
-            "touches": touches, "prev_owner": prev, "emails_ok": emails_ok}
+            "touches": touches, "prev_owner": prev, "connected": connected, "emails_ok": emails_ok}
 
 
-def grade_lead(created, touches, owner, now, emails_ok=True):
+def grade_lead(created, touches, owner, now, emails_ok=True, connected_at=None):
     """Inbound Outreach Standard (per David, 2026-12-08). Clock starts at lead creation; exact hours.
     Rule 1: first outreach within 24 h. Rule 2: 4+ outreaches within 7 days, at least 1 a call.
     Counts: outbound calls (incl. voicemails), sent emails; only the lead owner's. Returns a dict."""
@@ -989,19 +997,26 @@ def grade_lead(created, touches, owner, now, emails_ok=True):
     n, call = len(T), any(k == "call" for _, k in T)
     r1 = "met" if first and first <= d1 else ("pending" if now < d1 else "missed")
     r2 = "met" if n >= 4 and call else ("running" if now < d7 else "missed")
+    # Connection override (per David, 2026-12-11): once the Lead has been moved to Connected (or Qualified)
+    # in HubSpot, it trumps everything -> both rules met, green.
+    ct = ts(connected_at) if connected_at else None
+    conn = None
+    if ct and created - timedelta(minutes=5) <= ct <= now:
+        conn, r1, r2 = "yes", "met", "met"
     if r1 == "pending":
         flag = "new"
     elif r1 == "met" and r2 == "met":
         flag = "green"
     elif r1 == "met" and r2 == "running":
         flag = "yellow"
-    elif n == 0 or (r1 == "missed" and r2 == "missed"):
+    elif (n == 0 and not conn) or (r1 == "missed" and r2 == "missed"):
         flag = "red"
     else:
         flag = "orange"            # one rule missed (incl. Rule 1 missed while Rule 2 still running)
     need = max(4 - n, 0 if call else 1)
     return {"flag": flag, "r1": r1, "r2": r2, "n": n, "call": call, "first": first, "d1": d1, "d7": d7,
-            "need": need, "last": T[-1][0] if T else None, "partial": not emails_ok}
+            "need": need, "last": T[-1][0] if T else None, "partial": not emails_ok,
+            "conn": conn, "connected": ct}
 
 
 LG_FLAG_ORDER = {"red": 0, "orange": 1, "new": 2, "yellow": 3, "green": 4}
@@ -1068,7 +1083,8 @@ def render_leads(lead_rows, owners, touch=None, *, start, first_mon, week_labels
         lid = str(p.get("hs_object_id"))
         owner = p.get("hubspot_owner_id") or ""
         credited = owner or (tdata.get("prev_owner") or {}).get(lid, "")
-        g = grade_lead(c, (tdata.get("touches") or {}).get(lid), credited, now, tdata.get("emails_ok", True)) if touch else None
+        g = grade_lead(c, (tdata.get("touches") or {}).get(lid), credited, now, tdata.get("emails_ok", True),
+                       (tdata.get("connected") or {}).get(lid)) if touch else None
         nm, co = lead_display_name(p, (tdata.get("contacts") or {}).get(lid))
         graded.append({"lead": p, "id": lid, "created": c, "owner": owner, "credited": credited, "g": g,
                        "name": nm, "co": co, "recent": c >= now - timedelta(days=LEAD_LIST_DAYS)})
@@ -1084,7 +1100,11 @@ def render_leads(lead_rows, owners, touch=None, *, start, first_mon, week_labels
         bits = [f'{g["n"]}/4', "call ✓" if g["call"] else "no call"]
         if g["first"]:
             bits.append(f'1st {short_dur(g["first"] - c)}')
-        if g["r1"] == "pending":
+        if g["connected"]:
+            bits.append(f'connected {short_dur(g["connected"] - c)}')
+        if g["conn"]:
+            status = "connected ✓"
+        elif g["r1"] == "pending":
             status = f'first touch due {g["d1"].astimezone(TZ).strftime("%a %-I:%M %p")}'
         elif g["r2"] == "running" and g["flag"] in ("yellow", "orange"):
             need = f'needs {g["need"]} more{" incl. a call" if not g["call"] else ""}'
@@ -1142,6 +1162,7 @@ def render_leads(lead_rows, owners, touch=None, *, start, first_mon, week_labels
             f'<div class="lcard lglegend"><div class="lct"><h2>Last 7 days · {len(recent)} leads</h2></div>'
             f'<div class="lgtally">{tally}</div>{legend}'
             f'<div class="lgrules">Rule 1: first touch ≤ 24 h · Rule 2: 4+ touches in 7 days incl. a call · '
+            f'Lead moved to Connected = green (overrides both rules) · '
             f'calls & sent emails by the lead owner</div>{note}</div></div>')
     if recent:
         right = f'<div class="lggrid" style="grid-template-columns:repeat({len(colhtml)},minmax(0,1fr))">{"".join(colhtml)}</div>'
